@@ -372,7 +372,9 @@ app.get('/api/student/sessions/:number', requireRole('student'), async (request,
         const studentId = response.locals.user.sub;
         const student = await db.query('select learning_mode from users where id=$1', [studentId]);
         const mode = student.rows[0]?.learning_mode;
-        const session = await db.query('select * from learning_sessions where session_number=$1', [sessionNumber]);
+        const session = await db.query(`select s.*,exists(select 1 from session_progress sp
+      where sp.session_id=s.id and sp.student_id=$2 and sp.status='completed') as completed
+      from learning_sessions s where s.session_number=$1`, [sessionNumber, studentId]);
         const block = sessionPublicationBlock(mode, session.rows[0]?.status);
         if (block)
             return response.status(409).json({ accessStatus: 'locked', message: block });
@@ -386,8 +388,9 @@ app.get('/api/student/sessions/:number', requireRole('student'), async (request,
       where a.session_id=$1 and a.kind='session' group by a.id
       order by (a.status='published') desc,a.created_at desc,a.id limit 1`, [session.rows[0].id]);
         const availability = lessonAvailability(mode, parts);
+        const { completed, ...sessionData } = session.rows[0];
         response.json({
-            session: session.rows[0], mode, parts, vocabulary: vocabulary.rows, storyChecks: checks.rows, assessment: assessment.rows[0] ?? null,
+            session: sessionData, sessionCompleted: completed, mode, parts, vocabulary: vocabulary.rows, storyChecks: checks.rows, assessment: assessment.rows[0] ?? null,
             accessStatus: availability.contentUnavailableReason ? 'content_unavailable' : 'available',
             ...availability, missingMedia: mode !== 'A' && Boolean(availability.contentUnavailableReason)
         });
@@ -415,6 +418,15 @@ app.post('/api/student/parts/:id/complete', requireRole('student'), async (reque
         if (unavailable || (part.mode !== 'A' && input.playbackSeconds <= 0)) {
             await client.query('rollback');
             return response.status(409).json({ message: unavailable ?? 'Finish playing the recording before completing this part.' });
+        }
+        if (part.mode !== 'A') {
+            // Replays and retries must preserve the original learning record, including playback time.
+            const completed = await client.query(`select 1 from lesson_part_progress where student_id=$1 and lesson_part_id=$2
+        union all select 1 from session_progress where student_id=$1 and session_id=$3 and status='completed' limit 1`, [studentId, part.id, part.session_id]);
+            if (completed.rowCount) {
+                await client.query('commit');
+                return response.json({ ok: true });
+            }
         }
         await client.query(`insert into lesson_part_progress(student_id,lesson_part_id,playback_seconds) values($1,$2,$3) on conflict(student_id,lesson_part_id) do update set playback_seconds=greatest(lesson_part_progress.playback_seconds,excluded.playback_seconds)`, [studentId, part.id, input.playbackSeconds]);
         await client.query(`insert into session_progress(student_id,session_id,status,started_at,last_part_number) values($1,$2,'in_progress',now(),$3)

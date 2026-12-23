@@ -8,8 +8,9 @@ import path from 'node:path'
 import { setTimeout } from 'node:timers/promises'
 import jwt from 'jsonwebtoken'
 import pg from 'pg'
+import { openMediaBrowser } from './test-media-browser.js'
 
-const [audioFile, videoFile] = process.argv.slice(2)
+const [audioFile, videoFile, browserExecutable] = process.argv.slice(2)
 if (!audioFile || !videoFile) throw new Error('Pass paths to existing test audio (.wav) and video (.webm or .mp4) files.')
 const videoMime = ({ '.webm': 'video/webm', '.mp4': 'video/mp4' } as Record<string, string>)[path.extname(videoFile).toLowerCase()]
 assert.ok(path.extname(audioFile).toLowerCase() === '.wav' && videoMime, 'Unsupported fixture extension.')
@@ -29,6 +30,7 @@ const testDb = new pg.Pool({ connectionString: testUrl.toString() })
 const mediaRoot = await mkdtemp(path.join(tmpdir(), 'scisense-access-'))
 const secret = 'local-session-access-test-secret-longer-than-32'
 let server: ChildProcess | undefined
+let browser: Awaited<ReturnType<typeof openMediaBrowser>> | undefined
 let created = false
 
 try {
@@ -72,7 +74,7 @@ try {
   const base = `http://127.0.0.1:${address.port}`
   await new Promise<void>(resolve => probe.close(() => resolve()))
   server = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
-    env: { ...process.env, DATABASE_URL: testUrl.toString(), DATABASE_SSL: 'false', JWT_SECRET: secret, MEDIA_ROOT: mediaRoot, PORT: String(address.port), NODE_ENV: 'development' },
+    env: { ...process.env, DATABASE_URL: testUrl.toString(), DATABASE_SSL: 'false', JWT_SECRET: secret, MEDIA_ROOT: mediaRoot, PORT: String(address.port), NODE_ENV: browserExecutable ? 'production' : 'development' },
     stdio: ['ignore', 'pipe', 'pipe']
   })
   let logs = ''
@@ -101,6 +103,13 @@ try {
   const detail = async (cookie: string, number = 1) => (await api(`/student/sessions/${number}`, cookie)).payload
   const submit = (cookie: string, assessment: typeof pretest, status = 200) => api(`/student/assessments/${assessment.id}/submit`, cookie, status, 'POST', { answers: assessment.answers })
   const complete = (cookie: string, partId: string, status = 200) => api(`/student/parts/${partId}/complete`, cookie, status, 'POST', { playbackSeconds: 1 })
+  const progressSnapshot = async (studentId: string) => (await testDb.query(`select
+    (select jsonb_agg(to_jsonb(p) order by p.lesson_part_id) from lesson_part_progress p where p.student_id=$1) as parts,
+    (select jsonb_agg(to_jsonb(p) order by p.session_id) from session_progress p where p.student_id=$1) as sessions,
+    (select jsonb_agg(to_jsonb(a) order by a.id) from assessment_attempts a where a.student_id=$1) as attempts,
+    (select jsonb_agg(to_jsonb(a) order by a.id) from assessment_answers a join assessment_attempts t on t.id=a.attempt_id where t.student_id=$1) as answers`, [studentId])).rows[0]
+  const replayCompletion = (cookie: string, partId: string, playbackSeconds: number) =>
+    api(`/student/parts/${partId}/complete`, cookie, 200, 'POST', { playbackSeconds })
 
   await api('/teacher/sessions/1/publish', teacherCookie, 409, 'POST')
   for (const assessment of [firstQuiz, secondQuiz]) await api(`/teacher/assessments/${assessment.id}/publish`, teacherCookie, 200, 'POST')
@@ -153,6 +162,7 @@ try {
     await api('/student/sessions/3', cookie, 409)
     const lesson = await detail(cookie)
     assert.equal(lesson.mode, mode)
+    assert.equal(lesson.sessionCompleted, false)
     const ownPart = parts.find(part => part.mode === mode)
     const assignedParts = mode === 'B' ? [ownPart.id, parts[4].id] : [ownPart.id]
     assert.deepEqual(lesson.parts.map((part: { id: string }) => part.id), assignedParts)
@@ -220,6 +230,12 @@ try {
     assert.deepEqual(await stream.bytes(), new Uint8Array(await file.slice(0, 16).arrayBuffer()))
     assert.equal((await fetch(mediaUrl)).status, 401)
     assert.equal((await fetch(mediaUrl, { headers: { Cookie: students.get('A')! } })).status, 404)
+    assert.equal((await fetch(mediaUrl, { headers: { Cookie: students.get(mode === 'B' ? 'C' : 'B')! } })).status, 404)
+    const { rows: [beforePretest] } = await testDb.query(`insert into users(email,password_hash,full_name,role,grade_level,section,learning_mode)
+      values($1,'fixture','Before Pretest','student','Grade 10','Test',$2) returning id`, [`before-${mode.toLowerCase()}@example.invalid`, mode])
+    const beforePretestCookie = `agham_session=${jwt.sign({ sub: beforePretest.id, role: 'student' }, secret)}`
+    assert.equal((await fetch(mediaUrl, { headers: { Cookie: beforePretestCookie } })).status, 404)
+    await complete(beforePretestCookie, part.id, 403)
     if (mode === 'C') {
       const track = await fetch(`${base}/media/${lesson.parts[0].caption_path}`, { headers: { Cookie: cookie } })
       assert.equal(track.status, 200)
@@ -237,14 +253,26 @@ try {
   const secondAudio = await upload(audio, `/teacher/parts/${parts[4].id}/media`)
   await api(`/teacher/media/${secondAudio.payload.asset.id}/publish`, teacherCookie, 200, 'POST')
   assert.equal((await dashboard(students.get('B')!)).sessions[0].accessStatus, 'available')
+  if (browserExecutable) {
+    browser = await openMediaBrowser(browserExecutable, base)
+    await browser.verifyPlayback(students.get('B')!, 'B', false)
+    await browser.verifyPlayback(students.get('C')!, 'C', false)
+  }
   await complete(students.get('B')!, parts[4].id)
   const readiness = (await api('/teacher/content-readiness', teacherCookie)).payload.sessions[0]
   assert.deepEqual([readiness.read_parts, readiness.audio_assets, readiness.video_assets], [1, 2, 1])
   for (const [mode, cookie] of students) {
-    await complete(cookie, parts.find(part => part.mode === mode).id)
+    const ownPart = parts.find(part => part.mode === mode)
+    await complete(cookie, ownPart.id)
     if (mode === 'A') {
       await submit(cookie, firstQuiz, 409)
       await api(`/student/story-checks/${check.id}`, cookie, 200, 'POST', { response: 'Story response' })
+    } else {
+      const studentId = (await dashboard(cookie)).profile.id
+      const before = await progressSnapshot(studentId)
+      await Promise.all([replayCompletion(cookie, ownPart.id, 3), replayCompletion(cookie, ownPart.id, 5)])
+      assert.deepEqual(await progressSnapshot(studentId), before, 'Replaying a completed part must preserve learning progress before the assessment.')
+      await api('/student/sessions/2', cookie, 403)
     }
     const assessment = await api(`/student/assessments/${firstQuiz.id}`, cookie)
     assert.equal(assessment.payload.questions.length, 5)
@@ -253,6 +281,41 @@ try {
     await api(`/teacher/students/${summary.profile.id}/mode`, teacherCookie, 409, 'PATCH', { mode: mode === 'A' ? 'B' : 'A' })
     assert.equal(summary.sessions[0].progress_status, 'completed')
     assert.equal(summary.sessions[1].lockedReason, null)
+    if (mode !== 'A') {
+      const before = await progressSnapshot(summary.profile.id)
+      const results = (await api('/student/results', cookie)).payload
+      const review = await detail(cookie)
+      assert.equal(review.sessionCompleted, true)
+      if (browser && (mode === 'B' || mode === 'C')) await browser.verifyPlayback(cookie, mode, true)
+      for (let replay = 0; replay < 3; replay++) {
+        for (const part of review.parts) {
+          assert.ok(part.completed_at)
+          const url = `${base}/media/${part.storage_path}`
+          const response = await fetch(url, { headers: { Cookie: cookie, Range: 'bytes=0-15' } })
+          assert.equal(response.status, 206)
+          assert.equal(response.headers.get('cache-control'), 'private, no-store')
+          await response.arrayBuffer()
+          await replayCompletion(cookie, part.id, 10 + replay)
+        }
+      }
+      await submit(cookie, firstQuiz, 409)
+      assert.deepEqual(await detail(cookie), review)
+      assert.deepEqual((await api('/student/results', cookie)).payload, results)
+      assert.deepEqual(await progressSnapshot(summary.profile.id), before, 'Review must preserve every original progress and assessment record.')
+      assert.deepEqual(await dashboard(cookie), summary)
+
+      await testDb.query("update media_assets set status='draft' where lesson_part_id=$1", [ownPart.id])
+      const url = `${base}/media/${review.parts[0].storage_path}`
+      assert.equal((await fetch(url, { headers: { Cookie: cookie } })).status, 404)
+      await complete(cookie, ownPart.id, 409)
+      await testDb.query("update media_assets set status='published' where lesson_part_id=$1", [ownPart.id])
+      await testDb.query("update learning_sessions set status='draft' where id=$1", [sessions[0].id])
+      await api('/student/sessions/1', cookie, 409)
+      assert.equal((await fetch(url, { headers: { Cookie: cookie } })).status, 404)
+      await complete(cookie, ownPart.id, 403)
+      await testDb.query("update learning_sessions set status='published' where id=$1", [sessions[0].id])
+      assert.deepEqual(await progressSnapshot(summary.profile.id), before)
+    }
     const next = await detail(cookie, 2)
     assert.equal(next.parts.length, mode === 'A' ? 1 : 0)
     assert.equal(Boolean(next.contentUnavailableReason), mode !== 'A')
@@ -286,8 +349,12 @@ try {
   assert.equal(listenerDashboard.sessions[2].status, 'published')
   assert.equal(listenerDashboard.sessions[2].contentUnavailableReason, null)
   assert.match(listenerDashboard.sessions[2].lockedReason, /Session 2/)
-  console.log('Session access passed for Mode A, Mode B, and Mode C using isolated accounts and existing test recordings.')
+  const { rows: [lockedMedia] } = await testDb.query('select storage_path from media_assets where lesson_part_id=$1', [audioOnlyPart.id])
+  assert.equal((await fetch(`${base}/media/${lockedMedia.storage_path}`, { headers: { Cookie: listener } })).status, 404)
+  await complete(listener, audioOnlyPart.id, 403)
+  console.log('Session access and unlimited replay passed for Mode A, Mode B, and Mode C using isolated accounts and test recordings.')
 } finally {
+  await browser?.close()
   if (server?.exitCode === null) server.kill()
   await testDb.end()
   if (created) await admin.query(`drop database "${databaseName}" with (force)`)

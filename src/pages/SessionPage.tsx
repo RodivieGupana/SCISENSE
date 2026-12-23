@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import {
   ArrowLeft, ArrowRight, BookOpen, Check, CheckCircle2, ChevronLeft, ChevronRight,
   Headphones, Languages, Lightbulb, LoaderCircle, LockKeyhole, MessageCircleQuestion,
-  PlayCircle, RefreshCw, Volume2, Video, X
+  PlayCircle, RefreshCw, RotateCcw, Volume2, Video, X
 } from 'lucide-react'
 import { DashboardShell } from '../components/DashboardShell'
 import { request } from '../lib/api'
@@ -23,6 +23,7 @@ function StudentSession({ number }: { number?: string }) {
   const [selectedTerm, setSelectedTerm] = useState<VocabularyTerm | null>(null)
   const [responses, setResponses] = useState<Record<string, string>>({})
   const [busyPart, setBusyPart] = useState('')
+  const savingPart = useRef(false)
   const [busyCheck, setBusyCheck] = useState('')
   const [refreshCount, setRefreshCount] = useState(0)
   const [refreshing, setRefreshing] = useState(false)
@@ -34,7 +35,7 @@ function StudentSession({ number }: { number?: string }) {
     setPartIndex(index => Math.min(index, Math.max(0, result.parts.length - 1)))
     setResponses(Object.fromEntries(result.storyChecks.map(check => [check.id, check.response_text ?? ''])))
   }
-  const load = () => request<SessionData>(`/student/sessions/${number}`).then(applyData).catch(error => setError(error.message))
+  const load = () => request<SessionData>(`/student/sessions/${number}`).then(applyData)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -64,16 +65,19 @@ function StudentSession({ number }: { number?: string }) {
   const completionPercent = data?.parts.length ? completedParts / data.parts.length * 100 : 0
 
   const completePart = async (item: LessonPart, playbackSeconds = 0) => {
+    if (savingPart.current || (data?.mode !== 'A' && (item.completed_at || data?.sessionCompleted))) return
+    savingPart.current = true
     setBusyPart(item.id)
     setError('')
     try {
       await request(`/student/parts/${item.id}/complete`, { method: 'POST', body: JSON.stringify({ playbackSeconds }) })
       await load()
       setNotice(`Part ${item.part_number} saved as complete.`)
-      if (partIndex < (data?.parts.length ?? 1) - 1) setPartIndex(partIndex + 1)
+      if (data?.mode === 'A' && partIndex < data.parts.length - 1) setPartIndex(partIndex + 1)
     } catch (error) {
       setError(error instanceof Error ? error.message : 'Could not save lesson progress.')
     } finally {
+      savingPart.current = false
       setBusyPart('')
     }
   }
@@ -132,7 +136,7 @@ function StudentSession({ number }: { number?: string }) {
         </ul>}
       </section>}
 
-      {part && <PartStepper parts={data.parts} activeIndex={partIndex} onSelect={setPartIndex}/>}
+      {part && <PartStepper parts={data.parts} activeIndex={partIndex} onSelect={setPartIndex} disabled={Boolean(busyPart)}/>}
 
       {part && <div className="mt-6 grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_19rem]">
         <article ref={articleRef} tabIndex={-1} key={part.id} className="student-card page-enter scroll-mt-28 overflow-hidden p-5 outline-none sm:p-8 lg:p-10">
@@ -144,14 +148,13 @@ function StudentSession({ number }: { number?: string }) {
 
           {!part.available && <p className="mt-7 rounded-2xl bg-amber-50 p-4 text-sm font-bold text-amber-900">{part.unavailableReason ?? 'Content is unavailable for this part.'}</p>}
           {part.available && data.mode === 'A' && part.body && <div className="mt-7 text-[1.05rem] leading-8 text-slate-700 sm:text-[1.1rem] sm:leading-9"><InteractiveText text={part.body} terms={data.vocabulary} onSelect={setSelectedTerm}/></div>}
-          {part.available && data.mode === 'B' && <AudioLesson part={part} onComplete={completePart}/>}
-          {part.available && data.mode === 'C' && <VideoLesson part={part} onComplete={completePart}/>}
+          {part.available && data.mode !== 'A' && <MediaLesson key={`${part.storage_path}:${part.caption_path}`} part={part} mode={data.mode} reviewing={Boolean(part.completed_at || data.sessionCompleted)} saving={busyPart === part.id} onComplete={completePart}/>}
 
           <div className="mt-9 border-t border-slate-100 pt-5">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <button disabled={partIndex === 0} onClick={() => setPartIndex(partIndex - 1)} className="secondary order-2 sm:order-1"><ChevronLeft size={19}/>Previous</button>
+              <button disabled={Boolean(busyPart) || partIndex === 0} onClick={() => setPartIndex(partIndex - 1)} className="secondary order-2 sm:order-1"><ChevronLeft size={19}/>Previous</button>
               {data.mode === 'A' && part.available && <button disabled={busyPart === part.id} onClick={() => void completePart(part)} className="primary order-1 sm:order-2 sm:w-auto sm:min-w-52">{busyPart === part.id ? <LoaderCircle className="animate-spin" size={19}/> : part.completed_at ? <Check size={19}/> : <CheckCircle2 size={19}/>} {part.completed_at ? 'Save and continue' : 'Mark part complete'}</button>}
-              <button disabled={partIndex === data.parts.length - 1} onClick={() => setPartIndex(partIndex + 1)} className="secondary order-3">Next<ChevronRight size={19}/></button>
+              <button disabled={Boolean(busyPart) || partIndex === data.parts.length - 1} onClick={() => setPartIndex(partIndex + 1)} className="secondary order-3">Next<ChevronRight size={19}/></button>
             </div>
           </div>
         </article>
@@ -159,7 +162,7 @@ function StudentSession({ number }: { number?: string }) {
         <aside className="space-y-4 lg:sticky lg:top-24">
           <section className="student-card p-5">
             <div className="flex items-center gap-2"><BookOpen className="text-science" size={19}/><h2 className="font-sans text-base font-extrabold text-navy">Lesson parts</h2></div>
-            <div className="mt-4 space-y-2">{data.parts.map((item, index) => <button key={item.id} onClick={() => setPartIndex(index)} aria-current={index === partIndex ? 'step' : undefined} className={`flex min-h-12 w-full items-center gap-3 rounded-2xl p-2.5 text-left text-sm font-bold transition ${index === partIndex ? 'bg-teal-50 text-science ring-1 ring-teal-100' : 'text-slate-600 hover:bg-slate-50'}`}>
+            <div className="mt-4 space-y-2">{data.parts.map((item, index) => <button key={item.id} disabled={Boolean(busyPart)} onClick={() => setPartIndex(index)} aria-current={index === partIndex ? 'step' : undefined} className={`flex min-h-12 w-full items-center gap-3 rounded-2xl p-2.5 text-left text-sm font-bold transition disabled:opacity-50 ${index === partIndex ? 'bg-teal-50 text-science ring-1 ring-teal-100' : 'text-slate-600 hover:bg-slate-50'}`}>
               <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-xl text-xs ${item.completed_at ? 'bg-emerald-100 text-emerald-700' : index === partIndex ? 'bg-science text-white' : 'bg-slate-100 text-slate-500'}`}>{item.completed_at ? <Check size={16} strokeWidth={3}/> : item.part_number}</span>
               <span className="line-clamp-2">{item.title}</span>
             </button>)}</div>
@@ -183,10 +186,10 @@ function BackToDashboard() {
   return <Link to="/student" className="mb-5 inline-flex min-h-11 items-center gap-2 rounded-xl px-2 text-sm font-extrabold text-science transition hover:bg-teal-50"><ArrowLeft size={18}/>Back to dashboard</Link>
 }
 
-function PartStepper({ parts, activeIndex, onSelect }: { parts: LessonPart[]; activeIndex: number; onSelect: (index: number) => void }) {
+function PartStepper({ parts, activeIndex, onSelect, disabled }: { parts: LessonPart[]; activeIndex: number; onSelect: (index: number) => void; disabled: boolean }) {
   return <nav className="mt-6 overflow-x-auto pb-2" aria-label="Lesson part progress"><ol className="flex min-w-max items-center gap-2">
     {parts.map((part, index) => <li key={part.id} className="flex items-center gap-2">
-      <button onClick={() => onSelect(index)} aria-current={index === activeIndex ? 'step' : undefined} aria-label={`Part ${part.part_number}: ${part.title}`} className={`grid h-10 w-10 place-items-center rounded-full text-sm font-extrabold transition ${index === activeIndex ? 'bg-science text-white shadow-lg shadow-teal-700/20' : part.completed_at ? 'bg-emerald-100 text-emerald-700' : 'border border-slate-200 bg-white text-slate-500'}`}>{part.completed_at ? <Check size={17} strokeWidth={3}/> : part.part_number}</button>
+      <button disabled={disabled} onClick={() => onSelect(index)} aria-current={index === activeIndex ? 'step' : undefined} aria-label={`Part ${part.part_number}: ${part.title}${part.completed_at ? ' (completed)' : ''}`} className={`grid h-11 w-11 place-items-center rounded-full text-sm font-extrabold transition disabled:opacity-50 ${index === activeIndex ? 'bg-science text-white shadow-lg shadow-teal-700/20' : part.completed_at ? 'bg-emerald-100 text-emerald-700' : 'border border-slate-200 bg-white text-slate-500'}`}>{part.completed_at ? <Check size={17} strokeWidth={3}/> : part.part_number}</button>
       {index < parts.length - 1 && <span className={`h-0.5 w-5 rounded-full ${part.completed_at ? 'bg-emerald-300' : 'bg-slate-200'}`}/>}
     </li>)}
   </ol></nav>
@@ -225,6 +228,13 @@ function StoryChecks({ checks, responses, setResponses, saveCheck, busyCheck }: 
 }
 
 function AssessmentUnlock({ data, lessonComplete }: { data: SessionData; lessonComplete: boolean }) {
+  if (data.sessionCompleted && data.mode !== 'A') return <section className="mt-7 rounded-[1.75rem] border border-emerald-100 bg-emerald-50 p-6 sm:p-8">
+    <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
+      <span className="grid h-14 w-14 shrink-0 place-items-center rounded-2xl bg-emerald-100 text-emerald-700"><CheckCircle2 size={27}/></span>
+      <div className="min-w-0 flex-1"><h2 className="text-2xl text-navy">Session assessment completed</h2><p className="mt-2 text-sm leading-6 text-slate-600">Your official result is saved. You can review the lesson as often as you like.</p></div>
+      <Link to="/progress" className="secondary shrink-0">View results<ArrowRight size={18}/></Link>
+    </div>
+  </section>
   const ready = lessonComplete && data.assessment?.status === 'published' && data.assessment.item_count === 5 && data.assessment.missing_keys === 0 && isUuid(data.assessment.id)
   const message = data.contentUnavailableReason
     ? 'The assessment will unlock after the required lesson content is available and complete.'
@@ -281,20 +291,66 @@ function MeaningCard({ icon: Icon, label, value, tone }: { icon: typeof Lightbul
   return <div className={`rounded-2xl p-4 ${styles[tone]}`}><div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-[.12em]"><Icon size={17}/>{label}</div><p className="mt-2 leading-7">{value}</p></div>
 }
 
-function AudioLesson({ part, onComplete }: { part: LessonPart; onComplete: (part: LessonPart, seconds?: number) => Promise<void> }) {
+function MediaLesson({ part, mode, reviewing, saving, onComplete }: {
+  part: LessonPart; mode: 'B' | 'C'; reviewing: boolean; saving: boolean;
+  onComplete: (part: LessonPart, seconds?: number) => Promise<void>
+}) {
   const [speed, setSpeed] = useState(1)
+  const [ready, setReady] = useState(false)
   const [failed, setFailed] = useState(false)
-  const audio = useRef<HTMLAudioElement>(null)
-  const changeSpeed = (value: number) => { setSpeed(value); if (audio.current) audio.current.playbackRate = value }
-  return <div className="mt-7 rounded-2xl bg-slate-50 p-4 sm:p-6"><audio ref={audio} className="w-full" controls src={`/media/${encodeURIComponent(part.storage_path!)}`} onError={() => setFailed(true)} onEnded={event => void onComplete(part, event.currentTarget.currentTime)}/>{failed && <p role="alert" className="mt-3 text-sm text-amber-900">This audio could not be played. Reload the session or let your teacher know.</p>}<label className="mt-4 block text-sm font-extrabold text-slate-600">Playback speed <select className="ml-2 rounded-xl border border-slate-200 bg-white p-2" value={speed} onChange={event => changeSpeed(Number(event.target.value))}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option></select></label></div>
-}
+  const [captionFailed, setCaptionFailed] = useState(false)
+  const [playError, setPlayError] = useState('')
+  const [finished, setFinished] = useState(false)
+  const media = useRef<HTMLMediaElement | null>(null)
+  const isAudio = mode === 'B'
+  const name = isAudio ? 'audio' : 'video'
 
-function VideoLesson({ part, onComplete }: { part: LessonPart; onComplete: (part: LessonPart, seconds?: number) => Promise<void> }) {
-  const [failed, setFailed] = useState(false)
-  return <>
-    <video className="mt-7 aspect-video w-full rounded-2xl bg-black shadow-lg" controls src={`/media/${encodeURIComponent(part.storage_path!)}`} onError={() => setFailed(true)} onEnded={event => void onComplete(part, event.currentTarget.currentTime)}>{part.caption_path && <track kind="captions" src={`/media/${encodeURIComponent(part.caption_path)}`} srcLang="en" label="English" default onError={() => setFailed(true)}/>}</video>
-    {failed && <p role="alert" className="mt-3 text-sm text-amber-900">The video or its captions could not load. Reload the session or let your teacher know.</p>}
-  </>
+  const changeSpeed = (value: number) => {
+    setSpeed(value)
+    if (media.current) media.current.playbackRate = value
+  }
+  const replay = async () => {
+    const player = media.current
+    if (!player) return
+    setPlayError('')
+    try {
+      player.currentTime = 0
+      await player.play()
+    } catch {
+      setPlayError(`Could not restart the ${name}. Try the player’s Play control or reload the session.`)
+    }
+  }
+  const endPlayback = (event: SyntheticEvent<HTMLMediaElement>) => {
+    setFinished(true)
+    if (!reviewing && !saving) void onComplete(part, event.currentTarget.currentTime)
+  }
+  const playerProps = {
+    ref: (element: HTMLMediaElement | null) => { media.current = element },
+    controls: true,
+    preload: 'metadata' as const,
+    src: `/media/${encodeURIComponent(part.storage_path!)}`,
+    'aria-label': `${part.title} ${name} lesson`,
+    onLoadedMetadata: () => { setReady(true); setFailed(false) },
+    onError: () => setFailed(true),
+    onPlay: () => { setFinished(false); setPlayError('') },
+    onEnded: endPlayback
+  }
+
+  return <div className={`mt-7 ${isAudio ? 'rounded-2xl bg-slate-50 p-4 sm:p-6' : ''}`}>
+    {isAudio ? <audio {...playerProps} className="w-full"/> : <video {...playerProps} playsInline className="aspect-video w-full rounded-2xl bg-black shadow-lg">
+      {part.caption_path && <track kind="captions" src={`/media/${encodeURIComponent(part.caption_path)}`} srcLang="en" label="English" default onLoad={() => setCaptionFailed(false)} onError={event => { event.stopPropagation(); setCaptionFailed(true) }}/>}
+    </video>}
+    {failed && <p role="alert" className="mt-3 text-sm text-amber-900">This {name} could not be played. Reload the session or let your teacher know.</p>}
+    {!isAudio && (!part.caption_path || captionFailed) && <p role="alert" className="mt-3 text-sm text-amber-900">WebVTT captions are missing or could not load. Let your teacher know.</p>}
+    {playError && <p role="alert" className="mt-3 text-sm text-amber-900">{playError}</p>}
+    <div className="mt-4 flex flex-wrap gap-3">
+      <button type="button" disabled={!ready || failed} onClick={() => void replay()} className="primary w-full sm:w-auto"><RotateCcw size={19}/>Replay</button>
+      {isAudio && <button type="button" disabled={!ready || failed} onClick={() => { if (media.current) media.current.currentTime = Math.max(0, media.current.currentTime - 10) }} className="secondary w-full sm:w-auto"><RotateCcw size={18}/>Rewind 10s</button>}
+    </div>
+    {saving && <p role="status" className="mt-3 text-sm font-bold text-slate-600">Saving lesson progress…</p>}
+    {finished && reviewing && <p role="status" className="mt-3 text-sm font-bold text-emerald-700">Playback finished. Replay this part anytime.</p>}
+    {isAudio && <label className="mt-4 block text-sm font-extrabold text-slate-600">Playback speed <select className="ml-2 min-h-11 rounded-xl border border-slate-200 bg-white p-2" value={speed} onChange={event => changeSpeed(Number(event.target.value))}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option></select></label>}
+  </div>
 }
 
 function SessionSkeleton() {
